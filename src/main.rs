@@ -9,6 +9,9 @@ use anyhow::Result;
 use clap::Parser;
 use ui::{App, AppConfig};
 
+const DEFAULT_READ_CONFIG_PATHS: [&str; 2] = ["/etc/ssh/ssh_config", "~/.ssh/config"];
+const DEFAULT_WRITE_CONFIG_PATH: &str = "~/.ssh/config";
+
 const AFTER_HELP: &str = "\
 INTERACTIVE KEYS:
   a       Add a host
@@ -16,6 +19,14 @@ INTERACTIVE KEYS:
   r       Reload SSH configuration files
   Enter   Connect to the selected host
   Esc     Quit
+
+CONFIGURATION FILES:
+  Without --config, sshs reads these files in order when they exist:
+    1. /etc/ssh/ssh_config
+    2. ~/.ssh/config
+  The current directory is not searched automatically. Use --config ./PATH to
+  opt in to a project-local file. Explicit paths replace the defaults and are
+  read in command-line order.
 
 CONFIGURATION WRITES:
   Without --config, new hosts are added to ~/.ssh/config.
@@ -76,13 +87,8 @@ fn main() -> Result<()> {
     let write_config_paths = args
         .config
         .clone()
-        .unwrap_or_else(|| vec!["~/.ssh/config".to_string()]);
-    let config_paths = args.config.unwrap_or_else(|| {
-        vec![
-            "/etc/ssh/ssh_config".to_string(),
-            "~/.ssh/config".to_string(),
-        ]
-    });
+        .unwrap_or_else(|| vec![DEFAULT_WRITE_CONFIG_PATH.to_string()]);
+    let config_paths = args.config.unwrap_or_else(default_read_config_paths);
 
     let mut app = App::new(&AppConfig {
         config_paths,
@@ -102,6 +108,10 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn default_read_config_paths() -> Vec<String> {
+    DEFAULT_READ_CONFIG_PATHS.map(str::to_string).to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +123,10 @@ mod tests {
 
         assert!(args.config.is_none());
         assert!(args.template.is_none());
+        assert_eq!(
+            default_read_config_paths(),
+            ["/etc/ssh/ssh_config", "~/.ssh/config"]
+        );
     }
 
     #[test]
@@ -127,6 +141,10 @@ mod tests {
         let help = Args::command().render_long_help().to_string();
 
         assert!(help.contains("INTERACTIVE KEYS:"));
+        assert!(help.contains("1. /etc/ssh/ssh_config"));
+        assert!(help.contains("2. ~/.ssh/config"));
+        assert!(help.contains("current directory is not searched automatically"));
+        assert!(help.contains("Explicit paths replace the defaults"));
         assert!(help.contains("Without --config, new hosts are added to ~/.ssh/config."));
         assert!(help.contains("loaded through Include."));
         assert!(help.contains("ProxyJump and ProxyCommand"));

@@ -51,6 +51,31 @@ When no `--config` path is supplied, new hosts are written to
 and additions. Existing hosts are edited in their original `Host` declaration,
 including declarations loaded through `Include`.
 
+### Configuration files and order
+
+Without `--config`, `sshs` attempts to read these files in the upstream order:
+
+1. `/etc/ssh/ssh_config`
+2. `~/.ssh/config`
+
+Missing default files are skipped. The current working directory is not
+searched automatically. To opt in to a project-local file, name it explicitly,
+for example `sshs --config ./ssh_config`.
+
+One or more explicit `--config` paths replace both defaults and are read in the
+order supplied. This is discovery order, not a complete implementation of
+OpenSSH option precedence; the files are parsed independently for the host
+list. When connecting without `--config`, OpenSSH evaluates its normal defaults.
+When `--config` is explicit, `sshs` invokes `ssh -F <source-file> <alias>` so the
+file that supplied the selected host is used for that connection.
+
+Write targets are intentionally narrower than read targets:
+
+- without `--config`, new hosts are appended to `~/.ssh/config`;
+- with one explicit path, new hosts are appended there;
+- with multiple explicit paths, `sshs` prompts for the destination; and
+- edits update the original `Host` declaration, including an included file.
+
 ### Interactive controls
 
 | Key | Action |
@@ -102,6 +127,31 @@ shell. Session start/end hooks are available through
   the application.
 - Validate complex configurations with OpenSSH itself, for example
   `ssh -G <host>`, before relying on changes in production.
+
+## Backward compatibility
+
+This fork is based on upstream `sshs` 4.7.2 and is versioned independently as a
+pre-1.0 project. Existing OpenSSH configuration files require no migration, and
+starting, searching, reloading, or connecting does not rewrite them. The
+upstream default discovery order, existing CLI option names, multiple
+`--config` values, templates, hooks, and the default `ssh <alias>` connection
+remain supported. `--show-proxy-command` is retained; `--show-proxy` is an
+additional alias.
+
+Intentional behavior differences are:
+
+- an explicit `--config` now controls the SSH connection through `ssh -F`; the
+  upstream version used it only to populate the host list;
+- `a`, `e`, and `r` are reserved for add, edit, and reload in the interactive
+  view;
+- include cycles and invalid edits fail with an error instead of continuing or
+  partially rewriting a file; and
+- corrected pattern and `Include` handling can change which hosts are displayed
+  for configurations that the upstream parser interpreted incorrectly.
+
+The compatibility commitment currently covers the CLI and OpenSSH config-file
+workflow, not a Rust library API. Until the fork reaches 1.0, material behavior
+changes will be called out here and in release notes.
 
 ## Requirements
 
