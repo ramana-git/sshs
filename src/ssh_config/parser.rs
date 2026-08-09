@@ -1,8 +1,10 @@
 use glob::glob;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use super::host::Entry;
@@ -38,15 +40,26 @@ impl Parser {
     where
         P: AsRef<Path>,
     {
-        let mut reader = BufReader::new(File::open(path)?);
-        self.parse(&mut reader)
+        let path = std::fs::canonicalize(path)?;
+        let mut included_paths = HashSet::from([path.clone()]);
+        let mut reader = BufReader::new(File::open(&path)?);
+        self.parse_with_includes(&mut reader, &mut included_paths, Some(&path))
     }
 
     /// # Errors
     ///
     /// Will return `Err` if the SSH configuration cannot be parsed.
     pub fn parse(&self, reader: &mut impl BufRead) -> Result<Vec<Host>, ParseError> {
-        let (global_host, mut hosts) = self.parse_raw(reader)?;
+        self.parse_with_includes(reader, &mut HashSet::new(), None)
+    }
+
+    fn parse_with_includes(
+        &self,
+        reader: &mut impl BufRead,
+        included_paths: &mut HashSet<PathBuf>,
+        source_path: Option<&Path>,
+    ) -> Result<Vec<Host>, ParseError> {
+        let (global_host, mut hosts) = self.parse_raw(reader, included_paths, source_path)?;
 
         if !global_host.is_empty() {
             for host in &mut hosts {
@@ -57,26 +70,33 @@ impl Parser {
         Ok(hosts)
     }
 
-    fn parse_raw(&self, reader: &mut impl BufRead) -> Result<(Host, Vec<Host>), ParseError> {
+    fn parse_raw(
+        &self,
+        reader: &mut impl BufRead,
+        included_paths: &mut HashSet<PathBuf>,
+        source_path: Option<&Path>,
+    ) -> Result<(Host, Vec<Host>), ParseError> {
         let mut parent_host = Host::new(Vec::new());
         let mut hosts = Vec::new();
 
         let mut line = String::new();
+        let mut line_number = 0;
         while reader.read_line(&mut line)? > 0 {
+            line_number += 1;
             // We separate parts that contain comments with #
             line = line.split('#').next().unwrap().trim().to_string();
             if line.is_empty() {
                 continue;
             }
 
-            let entry = parse_line(&line)?;
-            line.clear();
+            let parsed_line = std::mem::take(&mut line);
+            let entry = parse_line(&parsed_line)?;
 
             match entry.0 {
                 EntryType::Unknown(_) => {
                     if !self.ignore_unknown_entries {
                         return Err(UnknownEntryError {
-                            line,
+                            line: parsed_line,
                             entry: entry.0.to_string(),
                         }
                         .into());
@@ -84,14 +104,17 @@ impl Parser {
                 }
                 EntryType::Host => {
                     let patterns = parse_patterns(&entry.1);
-                    hosts.push(Host::new(patterns));
+                    hosts.push(match source_path {
+                        Some(path) => Host::with_origin(patterns, path, line_number, parsed_line),
+                        None => Host::new(patterns),
+                    });
 
                     continue;
                 }
                 EntryType::Include => {
                     let mut include_path = shellexpand::tilde(&entry.1).to_string();
 
-                    if !include_path.starts_with('/') {
+                    if !Path::new(&include_path).is_absolute() {
                         let ssh_config_directory = shellexpand::tilde("~/.ssh").to_string();
                         include_path = format!("{ssh_config_directory}/{include_path}");
                     }
@@ -100,10 +123,10 @@ impl Parser {
                         Ok(paths) => paths,
                         Err(e) => {
                             return Err(InvalidIncludeError {
-                                line,
+                                line: parsed_line,
                                 details: InvalidIncludeErrorDetails::Pattern(e),
                             }
-                            .into())
+                            .into());
                         }
                     };
 
@@ -112,15 +135,23 @@ impl Parser {
                             Ok(path) => path,
                             Err(e) => {
                                 return Err(InvalidIncludeError {
-                                    line,
+                                    line: parsed_line.clone(),
                                     details: InvalidIncludeErrorDetails::Glob(e),
                                 }
-                                .into())
+                                .into());
                             }
                         };
 
-                        let mut file = BufReader::new(File::open(path)?);
-                        let (included_parent_host, included_hosts) = self.parse_raw(&mut file)?;
+                        let path = std::fs::canonicalize(path)?;
+                        if !included_paths.insert(path.clone()) {
+                            return Err(ParseError::IncludeCycle(path));
+                        }
+
+                        let mut file = BufReader::new(File::open(&path)?);
+                        let included_result =
+                            self.parse_raw(&mut file, included_paths, Some(&path));
+                        included_paths.remove(&path);
+                        let (included_parent_host, included_hosts) = included_result?;
 
                         if hosts.is_empty() {
                             parent_host.extend_entries(&included_parent_host);
@@ -248,7 +279,10 @@ mod tests {
     #[test]
     fn test_include_file_parsing() {
         let included_path = testdata("include/included.conf");
-        let config = format!("Include {}\nHost main\n  Port 22\n", included_path.display());
+        let config = format!(
+            "Include {}\nHost main\n  Port 22\n",
+            included_path.display()
+        );
 
         let mut reader = std::io::BufReader::new(config.as_bytes());
         let parser = Parser::new();
@@ -262,6 +296,16 @@ mod tests {
             .collect();
         assert!(all_patterns.contains(&"included".to_string()));
         assert!(all_patterns.contains(&"main".to_string()));
+        let included = result
+            .iter()
+            .find(|host| host.get_patterns() == &["included".to_string()])
+            .unwrap();
+        assert_eq!(included.origins().len(), 1);
+        assert_eq!(
+            included.origins()[0].path(),
+            std::fs::canonicalize(included_path).unwrap()
+        );
+        assert_eq!(included.origins()[0].line(), 1);
     }
 
     #[test]
@@ -343,5 +387,22 @@ mod tests {
         assert_eq!(result[0].get(&EntryType::Hostname).unwrap(), "192.168.1.2");
         assert_eq!(result[0].get(&EntryType::User).unwrap(), "root");
         assert_eq!(result[0].get(&EntryType::Port).unwrap(), "22");
+    }
+
+    #[test]
+    fn test_include_cycle_is_rejected() {
+        let path =
+            std::env::temp_dir().join(format!("sshs-include-cycle-{}.conf", std::process::id()));
+        std::fs::write(&path, format!("Include \"{}\"\n", path.display()))
+            .expect("failed to create cycle fixture");
+        let canonical_path = std::fs::canonicalize(&path).expect("failed to canonicalize fixture");
+
+        let result = Parser::new().parse_file(&path);
+        std::fs::remove_file(&path).expect("failed to remove cycle fixture");
+
+        assert!(
+            matches!(result, Err(ParseError::IncludeCycle(ref cycle_path)) if cycle_path == &canonical_path),
+            "expected include cycle error, got {result:?}"
+        );
     }
 }

@@ -24,6 +24,7 @@ pub enum ParseError {
     UnparseableLine(String),
     UnknownEntry(UnknownEntryError),
     InvalidInclude(InvalidIncludeError),
+    IncludeCycle(PathBuf),
 }
 
 impl From<std::io::Error> for ParseError {
@@ -43,3 +44,4 @@ impl From<InvalidIncludeError> for ParseError {
         ParseError::InvalidInclude(e)
     }
 }
+use std::path::PathBuf;

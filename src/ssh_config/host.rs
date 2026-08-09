@@ -1,14 +1,39 @@
 use regex::Regex;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use super::EntryType;
 
 pub(crate) type Entry = (EntryType, String);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostOrigin {
+    path: PathBuf,
+    line: usize,
+    declaration: String,
+}
+
+impl HostOrigin {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    pub(crate) fn declaration(&self) -> &str {
+        &self.declaration
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Host {
     patterns: Vec<String>,
     entries: HashMap<EntryType, String>,
+    origins: Vec<HostOrigin>,
 }
 
 impl Host {
@@ -17,6 +42,24 @@ impl Host {
         Host {
             patterns,
             entries: HashMap::new(),
+            origins: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_origin(
+        patterns: Vec<String>,
+        path: &Path,
+        line: usize,
+        declaration: String,
+    ) -> Host {
+        Host {
+            patterns,
+            entries: HashMap::new(),
+            origins: vec![HostOrigin {
+                path: path.to_path_buf(),
+                line,
+                declaration,
+            }],
         }
     }
 
@@ -26,6 +69,11 @@ impl Host {
 
     pub(crate) fn extend_patterns(&mut self, host: &Host) {
         self.patterns.extend(host.patterns.clone());
+        for origin in &host.origins {
+            if !self.origins.contains(origin) {
+                self.origins.push(origin.clone());
+            }
+        }
     }
 
     pub(crate) fn extend_entries(&mut self, host: &Host) {
@@ -52,38 +100,55 @@ impl Host {
         &self.patterns
     }
 
+    #[allow(clippy::must_use_candidate)]
+    pub fn origins(&self) -> &[HostOrigin] {
+        &self.origins
+    }
+
     /// # Panics
     ///
     /// Will panic if the regex cannot be compiled.
     #[allow(clippy::must_use_candidate)]
     pub fn matching_pattern_regexes(&self) -> Vec<(Regex, bool)> {
-        if self.patterns.is_empty() {
+        let is_pattern_block = self.patterns.iter().any(|pattern| {
+            pattern.starts_with('!') || pattern.contains('*') || pattern.contains('?')
+        });
+        if !is_pattern_block {
             return Vec::new();
         }
 
         self.patterns
             .iter()
-            .filter_map(|pattern| {
-                let contains_wildcard =
-                    pattern.contains('*') || pattern.contains('?') || pattern.contains('!');
-                if !contains_wildcard {
-                    return None;
-                }
-
-                let mut pattern = pattern
-                    .replace('.', r"\.")
-                    .replace('*', ".*")
-                    .replace('?', ".");
-
-                let is_negated = pattern.starts_with('!');
-                if is_negated {
-                    pattern.remove(0);
-                }
-
-                pattern = format!("^{pattern}$");
-                Some((Regex::new(&pattern).unwrap(), is_negated))
+            .map(|pattern| {
+                let (is_negated, pattern) = match pattern.strip_prefix('!') {
+                    Some(pattern) => (true, pattern),
+                    None => (false, pattern.as_str()),
+                };
+                let pattern = regex::escape(pattern)
+                    .replace(r"\*", ".*")
+                    .replace(r"\?", ".");
+                let pattern = format!("^{pattern}$");
+                let regex =
+                    Regex::new(&pattern).expect("escaped SSH pattern should be valid regex");
+                (regex, is_negated)
             })
             .collect()
+    }
+
+    fn matches_pattern(&self, host: &str) -> bool {
+        let mut matched_positive = false;
+
+        for (regex, is_negated) in self.matching_pattern_regexes() {
+            if !regex.is_match(host) {
+                continue;
+            }
+            if is_negated {
+                return false;
+            }
+            matched_positive = true;
+        }
+
+        matched_positive
     }
 
     #[allow(clippy::must_use_candidate)]
@@ -107,7 +172,8 @@ pub trait HostVecExt {
     #[must_use]
     fn merge_same_hosts(&self) -> Self;
 
-    /// Spreads the hosts with multiple patterns into multiple hosts with one pattern.
+    /// Spreads literal aliases into individual hosts while preserving grouped
+    /// wildcard/negated patterns as a single matching rule.
     #[must_use]
     fn spread(&self) -> Self;
 
@@ -121,10 +187,10 @@ impl HostVecExt for Vec<Host> {
         let mut hosts = self.clone();
 
         for host in &mut hosts {
-            if host.get(&EntryType::Hostname).is_none() {
-                if let Some(name) = host.patterns.first().cloned() {
-                    host.update((EntryType::Hostname, name));
-                }
+            if host.get(&EntryType::Hostname).is_none()
+                && let Some(name) = host.patterns.first().cloned()
+            {
+                host.update((EntryType::Hostname, name));
             }
         }
 
@@ -169,6 +235,10 @@ impl HostVecExt for Vec<Host> {
                 hosts.push(host.clone());
                 continue;
             }
+            if !host.matching_pattern_regexes().is_empty() {
+                hosts.push(host.clone());
+                continue;
+            }
 
             for pattern in patterns {
                 let mut new_host = host.clone();
@@ -188,8 +258,7 @@ impl HostVecExt for Vec<Host> {
         let mut pattern_indexes = Vec::new();
 
         for i in 0..hosts.len() {
-            let matching_pattern_regexes = hosts[i].matching_pattern_regexes();
-            if matching_pattern_regexes.is_empty() {
+            if hosts[i].matching_pattern_regexes().is_empty() {
                 continue;
             }
 
@@ -204,14 +273,9 @@ impl HostVecExt for Vec<Host> {
                     continue;
                 }
 
-                for (regex, is_negated) in &matching_pattern_regexes {
-                    if regex.is_match(&hosts[j].patterns[0]) == *is_negated {
-                        continue;
-                    }
-
+                if hosts[i].matches_pattern(&hosts[j].patterns[0]) {
                     let host = hosts[i].clone();
                     hosts[j].extend_if_not_contained(&host);
-                    break;
                 }
             }
         }
@@ -246,7 +310,7 @@ mod tests {
         host.update((EntryType::Hostname, "example.com".to_string()));
         hosts.push(host);
 
-        let mut host = Host::new(vec!["!example.com".to_string()]);
+        let mut host = Host::new(vec!["*".to_string(), "!example.com".to_string()]);
         host.update((EntryType::User, "hello".to_string()));
         hosts.push(host);
 
@@ -274,6 +338,36 @@ mod tests {
         assert_eq!(hosts[1].entries[&EntryType::Hostname], "example.com");
         assert_eq!(hosts[1].entries[&EntryType::User], "hello");
         assert_eq!(hosts[1].entries[&EntryType::Port], "22");
+    }
+
+    #[test]
+    fn test_combined_positive_and_negative_patterns_stay_grouped() {
+        let mut hosts = Vec::new();
+
+        let mut rule = Host::new(vec![
+            "*.example.com".to_string(),
+            "!blocked.example.com".to_string(),
+        ]);
+        rule.update((EntryType::User, "matched".to_string()));
+        hosts.push(rule);
+
+        for name in ["good.example.com", "blocked.example.com", "other.net"] {
+            hosts.push(Host::new(vec![name.to_string()]));
+        }
+
+        let hosts = hosts.apply_patterns();
+
+        assert_eq!(hosts[0].get(&EntryType::User).as_deref(), Some("matched"));
+        assert_eq!(hosts[1].get(&EntryType::User), None);
+        assert_eq!(hosts[2].get(&EntryType::User), None);
+    }
+
+    #[test]
+    fn test_pattern_regex_escapes_regex_metacharacters() {
+        let host = Host::new(vec!["server[1]*".to_string()]);
+
+        assert!(host.matches_pattern("server[1].example"));
+        assert!(!host.matches_pattern("server11.example"));
     }
 
     #[test]

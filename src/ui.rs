@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::{
     cursor::{Hide, Show},
     event::{
@@ -6,9 +6,9 @@ use crossterm::{
         KeyModifiers,
     },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
+use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 #[allow(clippy::wildcard_imports)]
 use ratatui::{prelude::*, widgets::*};
 use std::{
@@ -18,13 +18,18 @@ use std::{
     rc::Rc,
 };
 use style::palette::tailwind;
-use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
+use tui_input::backend::crossterm::EventHandler;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{searchable::Searchable, ssh};
+use crate::{
+    searchable::Searchable,
+    ssh,
+    ssh_config::editor::{self, FieldEdit, HostEdits, NewHost},
+};
 
-const INFO_TEXT: &str = "(Esc) quit | (↑) move up | (↓) move down | (enter) select";
+const INFO_TEXT: &str =
+    "(Esc) quit | (↑/↓) move | (enter) connect | (a) add | (e) edit | (r) reload";
 
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -36,7 +41,9 @@ pub struct AppConfig {
     pub sort_by_levenshtein: bool,
     pub show_proxy_command: bool,
 
-    pub command_template: String,
+    pub command_template: Option<String>,
+    pub use_source_config: bool,
+    pub write_config_paths: Vec<String>,
     pub command_template_on_session_start: Option<String>,
     pub command_template_on_session_end: Option<String>,
     pub exit_after_ssh_session_ends: bool,
@@ -72,17 +79,19 @@ impl App {
             let parsed_hosts = match ssh::parse_config(path) {
                 Ok(hosts) => hosts,
                 Err(err) => {
-                    if let ssh::ParseConfigError::Io(io_err) = &err {
-                        if io_err.kind() == std::io::ErrorKind::NotFound {
-                            if path == "/etc/ssh/ssh_config" {
-                                // Ignore missing system-wide SSH configuration file
-                                continue;
-                            }
-
-                            anyhow::bail!(
-                                "SSH configuration file not found: {path}\nCreate it, or pass a different path with -c/--config."
-                            );
+                    if let ssh::ParseConfigError::Io(io_err) = &err
+                        && io_err.kind() == std::io::ErrorKind::NotFound
+                    {
+                        if path == "/etc/ssh/ssh_config" || config.write_config_paths.contains(path)
+                        {
+                            // Missing default/editable files may be created
+                            // through the add-host flow.
+                            continue;
                         }
+
+                        anyhow::bail!(
+                            "SSH configuration file not found: {path}\nCreate it, or pass a different path with -c/--config."
+                        );
                     }
 
                     anyhow::bail!("Failed to parse SSH configuration file: {err:?}");
@@ -134,19 +143,17 @@ impl App {
         let stdout = io::stdout().lock();
         let backend = CrosstermBackend::new(stdout);
         let terminal = Rc::new(RefCell::new(Terminal::new(backend)?));
+        let mut restore_guard = TerminalRestoreGuard::new(&terminal);
 
         setup_terminal(&terminal)?;
-
-        // create app and run it
-        let res = self.run(&terminal);
-
-        restore_terminal(&terminal)?;
-
-        if let Err(err) = res {
-            println!("{err:?}");
+        let run_result = self.run(&terminal);
+        let restore_result = restore_terminal(&terminal);
+        if restore_result.is_ok() {
+            restore_guard.disarm();
         }
 
-        Ok(())
+        run_result?;
+        restore_result
     }
 
     fn run<B>(&mut self, terminal: &Rc<RefCell<Terminal<B>>>) -> Result<()>
@@ -223,30 +230,155 @@ impl App {
                     return Ok(AppKeyAction::Ok);
                 }
 
-                let host: &ssh::Host = &self.hosts[selected];
+                let host = self.hosts[selected].clone();
 
-                restore_terminal(terminal).expect("Failed to restore terminal");
-
-                if let Some(template) = &self.config.command_template_on_session_start {
-                    host.run_command_template(template)?;
-                }
-
-                host.run_command_template(&self.config.command_template)?;
-
-                if let Some(template) = &self.config.command_template_on_session_end {
-                    host.run_command_template(template)?;
-                }
-
-                setup_terminal(terminal).expect("Failed to setup terminal");
+                restore_terminal(terminal)?;
+                let command_result = self.run_selected_host(&host);
+                let setup_result = setup_terminal(terminal);
+                setup_result?;
+                command_result?;
 
                 if self.config.exit_after_ssh_session_ends {
                     return Ok(AppKeyAction::Stop);
                 }
             }
+            Char('a') if !is_ctrl_pressed => {
+                restore_terminal(terminal)?;
+                let action_result = self.add_host_interactive(terminal);
+                show_action_error(terminal, &action_result)?;
+                setup_terminal(terminal)?;
+                if action_result.is_err() {
+                    return Ok(AppKeyAction::Ok);
+                }
+            }
+            Char('e') if !is_ctrl_pressed => {
+                restore_terminal(terminal)?;
+                let action_result = self.edit_selected_host_interactive(terminal);
+                show_action_error(terminal, &action_result)?;
+                setup_terminal(terminal)?;
+                if action_result.is_err() {
+                    return Ok(AppKeyAction::Ok);
+                }
+            }
+            Char('r') if !is_ctrl_pressed => self.reload_hosts()?,
             _ => return Ok(AppKeyAction::Continue),
         }
 
         Ok(AppKeyAction::Ok)
+    }
+
+    fn run_selected_host(&self, host: &ssh::Host) -> Result<()> {
+        if let Some(template) = &self.config.command_template_on_session_start {
+            host.run_command_template(template)?;
+        }
+
+        let session_result = match &self.config.command_template {
+            Some(template) => host.run_command_template(template),
+            None => host.run_ssh(self.config.use_source_config),
+        };
+
+        // Session-end hooks should still run when the SSH command returns a
+        // non-zero status.
+        let end_result = match &self.config.command_template_on_session_end {
+            Some(template) => host.run_command_template(template),
+            None => Ok(()),
+        };
+
+        session_result?;
+        end_result
+    }
+
+    fn add_host_interactive<B>(&mut self, terminal: &Rc<RefCell<Terminal<B>>>) -> Result<()>
+    where
+        B: Backend + std::io::Write,
+        <B as Backend>::Error: Send + Sync + 'static,
+    {
+        let Some(path) = choose_write_path(terminal, &self.config.write_config_paths)? else {
+            return Ok(());
+        };
+        let Some(alias) = prompt_required(terminal, "Host alias (blank cancels)")? else {
+            return Ok(());
+        };
+        let host = NewHost {
+            alias,
+            hostname: prompt_optional(terminal, "HostName")?,
+            user: prompt_optional(terminal, "User")?,
+            port: prompt_optional(terminal, "Port")?,
+            proxy_jump: prompt_optional(terminal, "ProxyJump (jump host)")?,
+            proxy_command: prompt_optional(
+                terminal,
+                "ProxyCommand (advanced; OpenSSH runs this through a shell)",
+            )?,
+        };
+        editor::append_host(&editor::resolve_path(&path), &host)?;
+        self.reload_hosts()
+    }
+
+    fn edit_selected_host_interactive<B>(
+        &mut self,
+        terminal: &Rc<RefCell<Terminal<B>>>,
+    ) -> Result<()>
+    where
+        B: Backend + std::io::Write,
+        <B as Backend>::Error: Send + Sync + 'static,
+    {
+        let selected = self.table_state.selected().unwrap_or(0);
+        let host = self
+            .hosts
+            .iter()
+            .nth(selected)
+            .cloned()
+            .context("no host is selected")?;
+        if host.origins.is_empty() {
+            anyhow::bail!("the selected host has no editable source declaration");
+        }
+
+        write_terminal_line(
+            terminal,
+            &format!("Editing Host {} (blank keeps, '-' removes)", host.name),
+        )?;
+        let mut edits = HostEdits {
+            hostname: prompt_edit(terminal, "HostName", Some(&host.destination))?,
+            user: prompt_edit(terminal, "User", host.user.as_deref())?,
+            port: prompt_edit(terminal, "Port", host.port.as_deref())?,
+            proxy_jump: prompt_edit(terminal, "ProxyJump", host.proxy_jump.as_deref())?,
+            proxy_command: prompt_edit(terminal, "ProxyCommand", host.proxy_command.as_deref())?,
+        };
+        if matches!(edits.proxy_jump, FieldEdit::Set(_))
+            && host.proxy_command.is_some()
+            && matches!(edits.proxy_command, FieldEdit::Keep)
+        {
+            edits.proxy_command = FieldEdit::Remove;
+        }
+        if matches!(edits.proxy_command, FieldEdit::Set(_))
+            && host.proxy_jump.is_some()
+            && matches!(edits.proxy_jump, FieldEdit::Keep)
+        {
+            edits.proxy_jump = FieldEdit::Remove;
+        }
+
+        let mut origins = host.origins;
+        origins.sort_by(|left, right| {
+            left.path()
+                .cmp(right.path())
+                .then_with(|| right.line().cmp(&left.line()))
+        });
+        origins.dedup();
+        for origin in &origins {
+            editor::update_host(origin, &edits)?;
+        }
+        self.reload_hosts()
+    }
+
+    fn reload_hosts(&mut self) -> Result<()> {
+        let mut config = self.config.clone();
+        config.search_filter = Some(self.search.value().to_string());
+        let reloaded = App::new(&config)?;
+        self.hosts = reloaded.hosts;
+        self.table_columns_constraints = reloaded.table_columns_constraints;
+        self.table_state
+            .select((!self.hosts.is_empty()).then_some(0));
+        Ok(())
     }
 
     fn on_key_press_ctrl(&mut self, key: KeyEvent) -> AppKeyAction {
@@ -380,11 +512,8 @@ impl App {
             let proxy_len = self
                 .hosts
                 .non_filtered_iter()
-                .map(|d| match &d.proxy_command {
-                    Some(proxy) => proxy.as_str(),
-                    None => "",
-                })
-                .map(UnicodeWidthStr::width)
+                .map(ssh::Host::proxy_display)
+                .map(|proxy| UnicodeWidthStr::width(proxy.as_str()))
                 .max()
                 .unwrap_or(0);
             lengths.push(proxy_len);
@@ -400,6 +529,156 @@ impl App {
                 .skip(1)
                 .map(|len| Constraint::Min(u16::try_from(*len).unwrap_or_default() + 1)),
         );
+        self.table_columns_constraints = new_constraints;
+    }
+}
+
+fn write_terminal<B>(terminal: &Rc<RefCell<Terminal<B>>>, message: &str) -> Result<()>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    let mut terminal = terminal.borrow_mut();
+    terminal.backend_mut().write_all(message.as_bytes())?;
+    std::io::Write::flush(terminal.backend_mut())?;
+    Ok(())
+}
+
+fn write_terminal_line<B>(terminal: &Rc<RefCell<Terminal<B>>>, message: &str) -> Result<()>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    write_terminal(terminal, &format!("{message}\n"))
+}
+
+fn read_terminal_line<B>(terminal: &Rc<RefCell<Terminal<B>>>, prompt: &str) -> Result<String>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    write_terminal(terminal, &format!("{prompt}: "))?;
+    let mut value = String::new();
+    io::stdin().read_line(&mut value)?;
+    Ok(value.trim().to_string())
+}
+
+fn prompt_required<B>(terminal: &Rc<RefCell<Terminal<B>>>, prompt: &str) -> Result<Option<String>>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    let value = read_terminal_line(terminal, prompt)?;
+    Ok((!value.is_empty()).then_some(value))
+}
+
+fn prompt_optional<B>(terminal: &Rc<RefCell<Terminal<B>>>, prompt: &str) -> Result<Option<String>>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    prompt_required(terminal, prompt)
+}
+
+fn prompt_edit<B>(
+    terminal: &Rc<RefCell<Terminal<B>>>,
+    name: &str,
+    current: Option<&str>,
+) -> Result<FieldEdit>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    let prompt = current.map_or_else(|| name.to_string(), |value| format!("{name} [{value}]"));
+    match read_terminal_line(terminal, &prompt)?.as_str() {
+        "" => Ok(FieldEdit::Keep),
+        "-" => Ok(FieldEdit::Remove),
+        value => Ok(FieldEdit::Set(value.to_string())),
+    }
+}
+
+fn choose_write_path<B>(
+    terminal: &Rc<RefCell<Terminal<B>>>,
+    paths: &[String],
+) -> Result<Option<String>>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    match paths {
+        [] => anyhow::bail!("no writable SSH configuration path is configured"),
+        [path] => Ok(Some(path.clone())),
+        _ => {
+            write_terminal_line(terminal, "Choose the SSH config to update:")?;
+            for (index, path) in paths.iter().enumerate() {
+                write_terminal_line(terminal, &format!("  {}. {path}", index + 1))?;
+            }
+            let selection = read_terminal_line(terminal, "Config number (blank cancels)")?;
+            if selection.is_empty() {
+                return Ok(None);
+            }
+            let index: usize = selection
+                .parse()
+                .context("config selection must be a number")?;
+            paths
+                .get(index.saturating_sub(1))
+                .cloned()
+                .map(Some)
+                .context("config selection is out of range")
+        }
+    }
+}
+
+fn show_action_error<B>(
+    terminal: &Rc<RefCell<Terminal<B>>>,
+    action_result: &Result<()>,
+) -> Result<()>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    if let Err(error) = action_result {
+        write_terminal_line(terminal, &format!("Error: {error:#}"))?;
+        let _ = read_terminal_line(terminal, "Press Enter to return")?;
+    }
+    Ok(())
+}
+
+struct TerminalRestoreGuard<'a, B>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    terminal: &'a Rc<RefCell<Terminal<B>>>,
+    armed: bool,
+}
+
+impl<'a, B> TerminalRestoreGuard<'a, B>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    fn new(terminal: &'a Rc<RefCell<Terminal<B>>>) -> Self {
+        Self {
+            terminal,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<B> Drop for TerminalRestoreGuard<'_, B>
+where
+    B: Backend + std::io::Write,
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = restore_terminal(self.terminal);
+        }
     }
 }
 
@@ -500,7 +779,7 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
             host.port.clone().unwrap_or_default(),
         ];
         if app.config.show_proxy_command {
-            content.push(host.proxy_command.clone().unwrap_or_default());
+            content.push(host.proxy_display());
         }
 
         content
@@ -546,14 +825,22 @@ mod tests {
 
     fn test_config() -> AppConfig {
         AppConfig {
-            config_paths: vec![crate::test_support::testdata("search_selection.conf")
-                .to_string_lossy()
-                .into_owned()],
+            config_paths: vec![
+                crate::test_support::testdata("search_selection.conf")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
             search_filter: None,
             sort_by_name: false,
             sort_by_levenshtein: false,
             show_proxy_command: false,
-            command_template: r#"ssh "{{{name}}}""#.to_string(),
+            command_template: None,
+            use_source_config: false,
+            write_config_paths: vec![
+                crate::test_support::testdata("search_selection.conf")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
             command_template_on_session_start: None,
             command_template_on_session_end: None,
             exit_after_ssh_session_ends: false,
@@ -588,6 +875,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_missing_writable_config_can_be_created_from_the_ui() {
+        let mut config = test_config();
+        let missing = std::env::temp_dir()
+            .join(format!("sshs-new-config-{}.conf", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        config.config_paths = vec![missing.clone()];
+        config.write_config_paths = vec![missing];
+
+        let app = App::new(&config).unwrap();
+
+        assert!(app.hosts.is_empty());
+    }
+
     /// Regression test for <https://github.com/quantumsheep/sshs/issues/154>:
     /// typing a search query used to keep the previously selected row index,
     /// which could point at an unrelated host once the list was refiltered.
@@ -613,5 +915,12 @@ mod tests {
         // The stale index (1) would previously stay selected, highlighting
         // "match2" instead of resetting to the top match "match1".
         assert_eq!(app.table_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn test_table_constraints_are_calculated() {
+        let app = App::new(&test_config()).unwrap();
+
+        assert_eq!(app.table_columns_constraints.len(), 5);
     }
 }
