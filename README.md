@@ -1,9 +1,5 @@
 # sshs
 
-<a href="https://repology.org/project/sshs/versions">
-    <img src="https://repology.org/badge/vertical-allrepos/sshs.svg" alt="Packaging status" align="right">
-</a>
-
 Terminal user interface for SSH.
 
 This repository is a fork of
@@ -11,6 +7,10 @@ This repository is a fork of
 by Nathanael Demacon. Fork changes are maintained by Ramana Reddy. See
 [FORK.md](FORK.md) for provenance and [LICENSE](LICENSE) for the retained MIT
 license notice.
+
+This fork is currently distributed from source. Package-manager entries and
+version tables for the `sshs` name describe the upstream project, not the code
+in this repository.
 
 ## Purpose
 
@@ -103,99 +103,34 @@ shell. Session start/end hooks are available through
 - Validate complex configurations with OpenSSH itself, for example
   `ssh -G <host>`, before relying on changes in production.
 
-<br>
-<br>
-
-[![example](https://i.imgur.com/vdve7d5.gif)](https://asciinema.org/a/642202)
-
 ## Requirements
 
-You need to have `ssh` installed and accessible from your terminal.
+- OpenSSH's `ssh` client must be installed and available on `PATH`.
+- Building this fork requires a stable Rust toolchain with Cargo. Install it
+  with [rustup](https://rustup.rs).
 
 ## Installation
 
-The package-manager commands and upstream release link below install the
-official upstream project. They do not necessarily include this fork's
-changes.
-
-### Homebrew
+No package-manager or prebuilt release currently represents this fork. Install
+the current `master` branch directly with Cargo:
 
 ```shell
-brew install sshs
+cargo install --locked --git https://github.com/ramana-git/sshs.git
 ```
 
-### Chocolatey
+Ensure Cargo's binary directory (normally `~/.cargo/bin`) is on `PATH`.
 
-Thanks to [Jakub Levý](https://github.com/jakublevy/chocopkgs/tree/master/sshs) for maintaining this package on Chocolatey.
-
-```shell
-choco install sshs
-```
-
-### Arch Linux
-
-```shell
-pacman -S sshs
-```
-
-### Alpine Linux
-
-`sshs` is available in Alpine Linux [testing repository](https://pkgs.alpinelinux.org/package/edge/testing/x86_64/sshs).
-
-```shell
-apk add sshs
-```
-
-### NetBSD
-
-`sshs` is available on NetBSD from the [official repository](https://pkgsrc.se/security/sshs).
-
-```shell
-pkgin install sshs
-```
-
-### NixOS / Nix
-
-#### As a Flake
-
-```shell
-nix profile install 'github:quantumsheep/sshs'
-```
-
-#### In your NixOS configuration
-
-```nix
-environment.systemPackages = with pkgs; [ sshs ];
-```
-
-#### In your Home Manager configuration
-
-```nix
-home.packages = with pkgs; [ sshs ];
-```
-
-### From upstream releases
-
-The upstream project publishes prebuilt binaries for Linux, macOS, and Windows
-at <https://github.com/quantumsheep/sshs/releases>.
-
-### Build this fork from source
-
-Building sshs from sources requires [Rust](https://www.rust-lang.org/) compiler and [Cargo](https://doc.rust-lang.org/cargo/) to be installed. You can install them with [rustup](https://rustup.rs).
-
-Be sure to have `~/.cargo/bin` in your `PATH` environment variable.
-
-Clone this fork, then build or install it locally:
+To inspect or modify the source before installing:
 
 ```bash
 git clone https://github.com/ramana-git/sshs.git
 cd sshs
-cargo build --release
+cargo build --release --locked
 # Or install it into ~/.cargo/bin:
-cargo install --path .
+cargo install --locked --path .
 ```
 
-The binary will be located at `./target/release/sshs` once the build is complete.
+The compiled binary is `target/release/sshs` (`sshs.exe` on Windows).
 
 ## Troubleshooting
 
@@ -230,7 +165,8 @@ Host "Use a proxy service"
   ProxyCommand connect-proxy %h %p
 ```
 
-You can check the [OpenBSD `ssh_config` reference](https://man.openbsd.org/ssh_config.5) for more information on how to setup `~/.ssh/config`.
+See the [OpenBSD `ssh_config` reference](https://man.openbsd.org/ssh_config.5)
+for details on how to set up `~/.ssh/config`.
 
 ## License
 

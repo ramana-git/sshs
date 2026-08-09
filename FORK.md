@@ -9,9 +9,10 @@ by Nathanael Demacon.
 - Original copyright: Copyright (c) 2022 Nathanael Demacon
 - Fork maintainer: Ramana Reddy
 
-The source was imported as a downloaded snapshot without its original `.git`
-history, so an exact upstream base commit is not available in this repository.
-If that commit becomes known, record it here for reproducibility.
+The fork changes are based on upstream commit
+[`714c8cb`](https://github.com/quantumsheep/sshs/commit/714c8cbd38baa46a3c990ad889c9b9568a6bc0c8)
+(`fix: give an actionable error when the SSH config file is missing`, dated
+2026-07-09). The repository retains the upstream Git history from that point.
 
 ## License preservation
 
