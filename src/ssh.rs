@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::process::Command;
 
 use crate::searchable::SearchableItem;
-use crate::ssh_config::{self, parser_error::ParseError, HostVecExt};
+use crate::ssh_config::{self, HostVecExt, parser_error::ParseError};
 
 #[derive(Debug, Serialize, Clone)]
 pub struct Host {
@@ -16,6 +16,10 @@ pub struct Host {
     pub destination: String,
     pub port: Option<String>,
     pub proxy_command: Option<String>,
+    pub proxy_jump: Option<String>,
+    pub config_path: String,
+    #[serde(skip)]
+    pub origins: Vec<ssh_config::HostOrigin>,
 }
 
 impl SearchableItem for Host {
@@ -25,6 +29,16 @@ impl SearchableItem for Host {
 }
 
 impl Host {
+    #[must_use]
+    pub fn proxy_display(&self) -> String {
+        match (&self.proxy_jump, &self.proxy_command) {
+            (Some(jump), Some(command)) => format!("jump: {jump} | command: {command}"),
+            (Some(jump), None) => format!("jump: {jump}"),
+            (None, Some(command)) => format!("command: {command}"),
+            (None, None) => String::new(),
+        }
+    }
+
     /// Renders a Handlebars template using the host's fields.
     ///
     /// # Errors
@@ -65,7 +79,34 @@ impl Host {
     pub fn run_command_template(&self, pattern: &str) -> anyhow::Result<()> {
         let status = self.spawn_command_template(pattern)?;
         if !status.success() {
-            std::process::exit(status.code().unwrap_or(1));
+            anyhow::bail!("Command exited with status {status}");
+        }
+
+        Ok(())
+    }
+
+    fn ssh_command(&self, use_source_config: bool) -> Command {
+        let mut command = Command::new("ssh");
+        if use_source_config {
+            command.arg("-F").arg(&self.config_path);
+        }
+        command.arg(&self.name);
+        command
+    }
+
+    /// Runs OpenSSH for this host, optionally using the configuration file from
+    /// which the host was discovered.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if OpenSSH cannot be started or exits unsuccessfully.
+    pub fn run_ssh(&self, use_source_config: bool) -> anyhow::Result<()> {
+        let mut command = self.ssh_command(use_source_config);
+        println!("Running command: {command:?}");
+
+        let status = command.spawn()?.wait()?;
+        if !status.success() {
+            anyhow::bail!("SSH exited with status {status}");
         }
 
         Ok(())
@@ -93,12 +134,13 @@ impl From<ParseError> for ParseConfigError {
 /// # Errors
 ///
 /// Will return `Err` if the SSH configuration file cannot be parsed.
-pub fn parse_config(raw_path: &String) -> Result<Vec<Host>, ParseConfigError> {
-    let normalized_path = shellexpand::tilde(&raw_path).to_string();
+pub fn parse_config(raw_path: &str) -> Result<Vec<Host>, ParseConfigError> {
+    let normalized_path = shellexpand::tilde(raw_path).to_string();
     let path = std::fs::canonicalize(normalized_path)?;
+    let config_path = path.to_string_lossy().into_owned();
 
     let hosts = ssh_config::Parser::new()
-        .parse_file(path)?
+        .parse_file(&path)?
         .apply_patterns()
         .apply_name_to_empty_hostname()
         .merge_same_hosts()
@@ -116,6 +158,9 @@ pub fn parse_config(raw_path: &String) -> Result<Vec<Host>, ParseConfigError> {
                 .unwrap_or_default(),
             port: host.get(&ssh_config::EntryType::Port),
             proxy_command: host.get(&ssh_config::EntryType::ProxyCommand),
+            proxy_jump: host.get(&ssh_config::EntryType::ProxyJump),
+            config_path: config_path.clone(),
+            origins: host.origins().to_vec(),
         })
         .collect();
 
@@ -212,6 +257,40 @@ mod tests {
                 .unwrap(),
             "ssh -p 22 testuser@example"
         );
+    }
+
+    #[test]
+    fn test_ssh_command_uses_source_config_when_requested() {
+        let hosts = load("basic.conf");
+        let command = hosts[0].ssh_command(true);
+        let args: Vec<_> = command.get_args().collect();
+
+        assert_eq!(command.get_program(), "ssh");
+        assert_eq!(args[0], "-F");
+        assert_eq!(args[1], hosts[0].config_path.as_str());
+        assert_eq!(args[2], "example");
+    }
+
+    #[test]
+    fn test_ssh_command_uses_openssh_defaults_without_override() {
+        let hosts = load("basic.conf");
+        let command = hosts[0].ssh_command(false);
+        let args: Vec<_> = command.get_args().collect();
+
+        assert_eq!(args, ["example"]);
+    }
+
+    #[test]
+    fn test_failed_command_returns_error_instead_of_exiting() {
+        let hosts = load("basic.conf");
+
+        #[cfg(windows)]
+        let result = hosts[0].run_command_template("cmd /C exit 7");
+        #[cfg(unix)]
+        let result = hosts[0].run_command_template("/bin/sh -c 'exit 7'");
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("status"), "unexpected error: {message}");
     }
 }
 

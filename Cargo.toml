@@ -1,10 +1,26 @@
 [package]
 name = "sshs"
-version = "4.7.2"
-edition = "2021"
+version = "0.1.0"
+edition = "2024"
 description = "Terminal user interface for SSH"
 license = "MIT"
-authors = ["Nathanael Demacon"]
+authors = ["Nathanael Demacon", "Ramana Reddy"]
+readme = "README.md"
+repository = "https://github.com/ramana-git/sshs"
+exclude = [
+    "/.github/",
+    "/docker/",
+    "/docker-compose.yml",
+    "/graphify-out/",
+    "/test",
+    "/testdata/docker.conf",
+    "/testdata/spaces_docker.conf",
+    "/testdata/ssh/",
+]
+
+[package.metadata.fork]
+upstream = "https://github.com/quantumsheep/sshs"
+upstream-license = "MIT"
 
 [[bin]]
 name = "sshs"
@@ -16,21 +32,21 @@ lto = true
 codegen-units = 1
 
 [dependencies]
-anyhow = "1.0.98"
-clap = { version = "4.5.37", features = ["derive"] }
-crossterm = "0.29.0"
-fuzzy-matcher = "0.3.7"
-glob = "0.3.2"
-handlebars = "6.3.2"
-itertools = "0.14.0"
-ratatui = "0.30.0"
-regex = { version = "1.11.1", default-features = false, features = ["std"] }
-serde = { version = "1.0.219", features = ["derive"] }
-shellexpand = "3.1.1"
-shlex = "1.3.0"
-strum = "0.28.0"
-strum_macros = "0.28.0"
-tui-input = "0.15.0"
-unicode-width = "0.2.2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+fuzzy-matcher = "0.3"
+glob = "0.3"
+handlebars = "6"
+itertools = "0.15"
+ratatui = "0.30"
+regex = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+shellexpand = "3"
+shlex = "2"
+strum = "0.28"
+strum_macros = "0.28"
+tui-input = "0.15"
+unicode-width = "0.2"
 
 [dev-dependencies]

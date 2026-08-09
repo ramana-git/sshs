@@ -49,7 +49,10 @@ where
             .iter()
             .filter(|host| (self.filter)(host, value))
             .map(|item| {
-                let score = self.matcher.fuzzy_match(item.search_text(), value).unwrap_or(0);
+                let score = self
+                    .matcher
+                    .fuzzy_match(item.search_text(), value)
+                    .unwrap_or(0);
                 (item.clone(), score)
             })
             .collect();
