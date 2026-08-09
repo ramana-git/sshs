@@ -9,6 +9,7 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
+use itertools::Itertools;
 #[allow(clippy::wildcard_imports)]
 use ratatui::{prelude::*, widgets::*};
 use std::{
@@ -243,19 +244,15 @@ impl App {
                 }
             }
             Char('a') if !is_ctrl_pressed => {
-                restore_terminal(terminal)?;
                 let action_result = self.add_host_interactive(terminal);
                 show_action_error(terminal, &action_result)?;
-                setup_terminal(terminal)?;
                 if action_result.is_err() {
                     return Ok(AppKeyAction::Ok);
                 }
             }
             Char('e') if !is_ctrl_pressed => {
-                restore_terminal(terminal)?;
                 let action_result = self.edit_selected_host_interactive(terminal);
                 show_action_error(terminal, &action_result)?;
-                setup_terminal(terminal)?;
                 if action_result.is_err() {
                     return Ok(AppKeyAction::Ok);
                 }
@@ -333,16 +330,33 @@ impl App {
             anyhow::bail!("the selected host has no editable source declaration");
         }
 
-        write_terminal_line(
-            terminal,
-            &format!("Editing Host {} (blank keeps, '-' removes)", host.name),
-        )?;
+        let edit_heading = format!("Editing Host {} (blank keeps, '-' removes)", host.name);
         let mut edits = HostEdits {
-            hostname: prompt_edit(terminal, "HostName", Some(&host.destination))?,
-            user: prompt_edit(terminal, "User", host.user.as_deref())?,
-            port: prompt_edit(terminal, "Port", host.port.as_deref())?,
-            proxy_jump: prompt_edit(terminal, "ProxyJump", host.proxy_jump.as_deref())?,
-            proxy_command: prompt_edit(terminal, "ProxyCommand", host.proxy_command.as_deref())?,
+            hostname: prompt_edit(
+                terminal,
+                &format!("{edit_heading}\n\nHostName"),
+                Some(&host.destination),
+            )?,
+            user: prompt_edit(
+                terminal,
+                &format!("{edit_heading}\n\nUser"),
+                host.user.as_deref(),
+            )?,
+            port: prompt_edit(
+                terminal,
+                &format!("{edit_heading}\n\nPort"),
+                host.port.as_deref(),
+            )?,
+            proxy_jump: prompt_edit(
+                terminal,
+                &format!("{edit_heading}\n\nProxyJump"),
+                host.proxy_jump.as_deref(),
+            )?,
+            proxy_command: prompt_edit(
+                terminal,
+                &format!("{edit_heading}\n\nProxyCommand"),
+                host.proxy_command.as_deref(),
+            )?,
         };
         if matches!(edits.proxy_jump, FieldEdit::Set(_))
             && host.proxy_command.is_some()
@@ -533,23 +547,55 @@ impl App {
     }
 }
 
-fn write_terminal<B>(terminal: &Rc<RefCell<Terminal<B>>>, message: &str) -> Result<()>
-where
-    B: Backend + std::io::Write,
-    <B as Backend>::Error: Send + Sync + 'static,
-{
-    let mut terminal = terminal.borrow_mut();
-    terminal.backend_mut().write_all(message.as_bytes())?;
-    std::io::Write::flush(terminal.backend_mut())?;
-    Ok(())
+#[derive(Debug, Eq, PartialEq)]
+enum PromptKeyAction {
+    Continue,
+    Submit,
+    Cancel,
 }
 
-fn write_terminal_line<B>(terminal: &Rc<RefCell<Terminal<B>>>, message: &str) -> Result<()>
-where
-    B: Backend + std::io::Write,
-    <B as Backend>::Error: Send + Sync + 'static,
-{
-    write_terminal(terminal, &format!("{message}\n"))
+fn handle_prompt_key(value: &mut String, key: KeyEvent) -> PromptKeyAction {
+    if key.kind != KeyEventKind::Press {
+        return PromptKeyAction::Continue;
+    }
+
+    match key.code {
+        KeyCode::Enter => PromptKeyAction::Submit,
+        KeyCode::Esc => PromptKeyAction::Cancel,
+        KeyCode::Backspace => {
+            value.pop();
+            PromptKeyAction::Continue
+        }
+        KeyCode::Char('c' | 'z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            PromptKeyAction::Cancel
+        }
+        KeyCode::Char(character)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            value.push(character);
+            PromptKeyAction::Continue
+        }
+        _ => PromptKeyAction::Continue,
+    }
+}
+
+fn append_prompt_paste(value: &mut String, pasted: &str) {
+    value.extend(pasted.chars().filter(|character| !character.is_control()));
+}
+
+fn render_prompt(frame: &mut Frame, prompt: &str, value: &str) {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "{prompt}: {value}\n\nEnter submits | Esc/Ctrl+C cancels | Backspace edits"
+        ))
+        .block(Block::bordered().title(" SSH host editor "))
+        .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn read_terminal_line<B>(terminal: &Rc<RefCell<Terminal<B>>>, prompt: &str) -> Result<String>
@@ -557,10 +603,23 @@ where
     B: Backend + std::io::Write,
     <B as Backend>::Error: Send + Sync + 'static,
 {
-    write_terminal(terminal, &format!("{prompt}: "))?;
     let mut value = String::new();
-    io::stdin().read_line(&mut value)?;
-    Ok(value.trim().to_string())
+
+    loop {
+        terminal
+            .borrow_mut()
+            .draw(|frame| render_prompt(frame, prompt, &value))?;
+
+        match event::read()? {
+            Event::Key(key) => match handle_prompt_key(&mut value, key) {
+                PromptKeyAction::Continue => {}
+                PromptKeyAction::Submit => return Ok(value.trim().to_string()),
+                PromptKeyAction::Cancel => return Ok(String::new()),
+            },
+            Event::Paste(pasted) => append_prompt_paste(&mut value, &pasted),
+            _ => {}
+        }
+    }
 }
 
 fn prompt_required<B>(terminal: &Rc<RefCell<Terminal<B>>>, prompt: &str) -> Result<Option<String>>
@@ -609,11 +668,15 @@ where
         [] => anyhow::bail!("no writable SSH configuration path is configured"),
         [path] => Ok(Some(path.clone())),
         _ => {
-            write_terminal_line(terminal, "Choose the SSH config to update:")?;
-            for (index, path) in paths.iter().enumerate() {
-                write_terminal_line(terminal, &format!("  {}. {path}", index + 1))?;
-            }
-            let selection = read_terminal_line(terminal, "Config number (blank cancels)")?;
+            let choices = paths
+                .iter()
+                .enumerate()
+                .map(|(index, path)| format!("  {}. {path}", index + 1))
+                .join("\n");
+            let prompt = format!(
+                "Choose the SSH config to update:\n{choices}\n\nConfig number (blank cancels)"
+            );
+            let selection = read_terminal_line(terminal, &prompt)?;
             if selection.is_empty() {
                 return Ok(None);
             }
@@ -638,8 +701,10 @@ where
     <B as Backend>::Error: Send + Sync + 'static,
 {
     if let Err(error) = action_result {
-        write_terminal_line(terminal, &format!("Error: {error:#}"))?;
-        let _ = read_terminal_line(terminal, "Press Enter to return")?;
+        let _ = read_terminal_line(
+            terminal,
+            &format!("Error: {error:#}\n\nPress Enter to return"),
+        )?;
     }
     Ok(())
 }
@@ -850,6 +915,72 @@ mod tests {
     fn type_char(app: &mut App, c: char) {
         let ev = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         app.handle_search_event(&ev);
+    }
+
+    #[test]
+    fn test_prompt_keyboard_input_accepts_text_and_backspace() {
+        let mut value = String::new();
+
+        for character in "aer-host".chars() {
+            assert_eq!(
+                handle_prompt_key(
+                    &mut value,
+                    KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE)
+                ),
+                PromptKeyAction::Continue
+            );
+        }
+        assert_eq!(value, "aer-host");
+
+        assert_eq!(
+            handle_prompt_key(
+                &mut value,
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+            ),
+            PromptKeyAction::Continue
+        );
+        assert_eq!(value, "aer-hos");
+        assert_eq!(
+            handle_prompt_key(
+                &mut value,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            ),
+            PromptKeyAction::Submit
+        );
+    }
+
+    #[test]
+    fn test_prompt_keyboard_input_can_be_cancelled() {
+        let mut value = "unchanged".to_string();
+
+        assert_eq!(
+            handle_prompt_key(&mut value, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            PromptKeyAction::Cancel
+        );
+        assert_eq!(
+            handle_prompt_key(
+                &mut value,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            PromptKeyAction::Cancel
+        );
+        assert_eq!(
+            handle_prompt_key(
+                &mut value,
+                KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)
+            ),
+            PromptKeyAction::Cancel
+        );
+        assert_eq!(value, "unchanged");
+    }
+
+    #[test]
+    fn test_prompt_paste_stays_on_one_line() {
+        let mut value = "host-".to_string();
+
+        append_prompt_paste(&mut value, "one\r\ntwo\t");
+
+        assert_eq!(value, "host-onetwo");
     }
 
     /// Regression test for <https://github.com/quantumsheep/sshs/issues/120>:
